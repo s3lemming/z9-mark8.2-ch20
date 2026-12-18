@@ -1,0 +1,13 @@
+Z9 mark8.2 CH20 pre-capture
+Copyright (C) 2026 s3lemming and contributors
+SPDX-License-Identifier: GPL-3.0-or-later
+
+The license applies to the project authors' source, tests and documentation.
+The assembly bridges include individual entry instructions for compatibility
+with the specific calling conventions. The linker script and source reference
+fixed addresses in the host program. No host program, vendor firmware image,
+camera UI assets, model weights or captured data are distributed here.
+
+Nikon and Z 9 identify the target product. This is an independent research
+project, unaffiliated with and not endorsed by Nikon. All third-party marks,
+firmware and resources remain the property of their respective owners.

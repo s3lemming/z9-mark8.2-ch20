@@ -1,0 +1,94 @@
+{
+  ".gitattributes": {
+    "bytes": 19,
+    "sha256": "d60f352d0db1404c70afb4bb8b2ca3fd1c610572aa40720e8a0b7baa7885418c"
+  },
+  ".github/workflows/check.yml": {
+    "bytes": 635,
+    "sha256": "e92711af55c297674fa2677e4b3f888647984bde14dda3e23b113899c4eac0a8"
+  },
+  ".gitignore": {
+    "bytes": 105,
+    "sha256": "445d61c8493d74b9c7599a41a7eee3a1b3e66adbd94ef7d23f27032d6c9c23d5"
+  },
+  "LICENSE": {
+    "bytes": 35149,
+    "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+  },
+  "NOTICE": {
+    "bytes": 721,
+    "sha256": "ac999f97acb1925018f1f2f17a8abbd82800328a2a6dbb110354ba075873a484"
+  },
+  "README.md": {
+    "bytes": 3704,
+    "sha256": "71b714eae4bb0abe2228ee0e6c74d81b83816c9532845a300357e8761211e893"
+  },
+  "docs/design.zh-CN.md": {
+    "bytes": 5134,
+    "sha256": "d16782175a42ae80f3ba9df711b9f0a157c6ba8f94b437f182bb25b934fbfd8d"
+  },
+  "docs/validation.zh-CN.md": {
+    "bytes": 4469,
+    "sha256": "7cf25452a6eba1c8b9eeadd025758e9aa4626f47fe313209394acf99a4f10b77"
+  },
+  "firmware/ch20.ld": {
+    "bytes": 935,
+    "sha256": "5b3a6f04d0ec1a865f1716f289dc15c2e603274593861999298714c304954095"
+  },
+  "firmware/ch20_policy.h": {
+    "bytes": 1860,
+    "sha256": "4b160ce38dda114fe8c5047e6f6e25d261f7f334c97fb472116bc151dd31fedd"
+  },
+  "firmware/ch_precapture.S": {
+    "bytes": 10718,
+    "sha256": "b9962907c3cdd15ec1b84b286abc6cc95e2bc52764bcf5f19599bd3ae9dabd28"
+  },
+  "firmware/ch_precapture.c": {
+    "bytes": 92874,
+    "sha256": "79644b2066ab7e2bcf542d43e8aa4c68482cd050913924494c2aadfaec19358e"
+  },
+  "firmware/ch_precapture_counter.h": {
+    "bytes": 3881,
+    "sha256": "9d491348c6b5cde7a4a3290a854e55e1873c544c9c3360fbe68264fb310fe1ee"
+  },
+  "firmware/ch_precapture_icon.h": {
+    "bytes": 471,
+    "sha256": "d29fcec9d92dac7eb0091af82e714c6eb99e4dcef43a260d2dbfb0e85612dd36"
+  },
+  "firmware/ch_precapture_icon.inc": {
+    "bytes": 8927,
+    "sha256": "0daf38216e595c809d35eb040eb57854bc4a2f19674df1c2889d91b0ff6dbd95"
+  },
+  "firmware/ch_precapture_limit.h": {
+    "bytes": 7644,
+    "sha256": "e360bc3ab4c020724dd5ddbed783f6466e4480c9bd905ac029759b0223759035"
+  },
+  "firmware/ch_precapture_publish.h": {
+    "bytes": 3033,
+    "sha256": "8e45ec40e82fdd75eebf6c6b29505b71b4e017abaa5e893c3ef6c8307cd06ffb"
+  },
+  "firmware/ch_precapture_series.h": {
+    "bytes": 1791,
+    "sha256": "4be7670327542dad8c1ca4c3fe0dbcd9e2c60479628b6bd234b477470d2f3d29"
+  },
+  "firmware/native_window.h": {
+    "bytes": 745,
+    "sha256": "2462b2f75a228e58bb9a6b834882822ee6eb9b910a08c721ebeaa4b79a035132"
+  },
+  "tests/run.py": {
+    "bytes": 581,
+    "sha256": "f3209041b6516f17ca24aa93bc3400ad02541a27abe8ff21af0250dd92a456ce"
+  },
+  "tests/test_ch20.c": {
+    "bytes": 3025,
+    "sha256": "fc09bbbc1243836c4aa95b2f379763e4225698e734b2e984e13cd9b5bda1f655"
+  },
+  "tools/build.py": {
+    "bytes": 2883,
+    "sha256": "471a485852e2690eae7bf545c5e823bcb895c1ddabda047953ad435af0b4c7ac"
+  },
+  "tools/check_public.py": {
+    "bytes": 2628,
+    "sha256": "0395a54b6540ced4ae34cfffb313eb69659bc97bf49309aed9f71f2e6a766814"
+  }
+}

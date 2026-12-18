@@ -1,0 +1,24 @@
+name: Source checks
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  ch20:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify source inventory
+        run: python3 -B tools/check_public.py
+      - name: Test CH20 helpers
+        run: python3 -B tests/run.py
+      - name: Install GNU AArch64 tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+      - name: Rebuild and verify CH20
+        run: python3 -B tools/build.py
