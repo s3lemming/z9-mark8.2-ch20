@@ -49,7 +49,7 @@ uint32_t m8_counter_request_read(uint32_t property)
 {
     uint32_t native=m8_counter_read(property);
     struct runtime *p=counter_runtime();
-    if(property==0x4505 && p) {
+    if(property==0x4505 && p && __atomic_load_n(&p->counter_active,__ATOMIC_ACQUIRE)) {
         uint32_t serial=__atomic_load_n(&p->counter_request_shadow,__ATOMIC_ACQUIRE);
         if(serial>native)return serial;
     }
@@ -58,15 +58,11 @@ uint32_t m8_counter_request_read(uint32_t property)
 uint32_t m8_counter_write(uint32_t property,uint32_t value)
 {
     struct runtime *p=counter_runtime();
-    if(property!=0x4505 || !p)
+    /* The private serial is valid only during an owned PRE/replay.
+     * Next counter_begin still takes max(previous serial,native).
+     * Native requests outside ownership see the real native serial. */
+    if(property!=0x4505 || !p || !__atomic_load_n(&p->counter_active,__ATOMIC_ACQUIRE))
         return M8_DIRECT(0x40ec7cd8,uint32_t (*)(uint32_t,uint32_t))(property,value);
-    if(!__atomic_load_n(&p->counter_active,__ATOMIC_ACQUIRE)) {
-        /* The original non-PRE task retains native serialization. Only this
-         * private serial needs an atomic increment; no new service lock. */
-        uint32_t before=counter_native_read(),rc=counter_native_write(value);
-        if(rc && value>before)__atomic_fetch_add(&p->counter_request_shadow,value-before,__ATOMIC_ACQ_REL);
-        return rc;
-    }
     if(!counter_lock(p))return 0;
     uint32_t before=__atomic_load_n(&p->counter_shadow,__ATOMIC_ACQUIRE);
     if(value>before) {
@@ -76,7 +72,12 @@ uint32_t m8_counter_write(uint32_t property,uint32_t value)
     uint32_t rc=1;
     /* Owned PRE publishes only when its actual quota-admitted writer accepts
      * the live M. Acquisitions after d2 is full must stay unpublished. */
-    if(__atomic_load_n(&p->full,__ATOMIC_ACQUIRE) && !__atomic_load_n(&p->precycle,__ATOMIC_ACQUIRE))rc=counter_publish_locked(p,value);
+    /* A physical hold, or its committed native end in the same
+     * numbered stream. A rolling acquisition is never eligible. */
+    if((!p->precycle && p->full) ||
+       (p->trigger_us && m82_post_key(p)==p->trigger_us &&
+        (__atomic_load_n(&p->full,__ATOMIC_ACQUIRE) ||
+         __atomic_load_n(&M82_DRAIN(p),__ATOMIC_ACQUIRE)==p->generation)))rc=counter_publish_locked(p,value);
     else receipt(p,0,21);
     __atomic_store_n(&p->counter_busy,0,__ATOMIC_RELEASE);
     return rc;

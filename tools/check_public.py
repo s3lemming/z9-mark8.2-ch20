@@ -10,6 +10,7 @@ ALLOWED = {
     ".gitattributes", ".gitignore", ".github/workflows/check.yml",
     "LICENSE", "NOTICE", "README.md", "docs/design.zh-CN.md", "docs/validation.zh-CN.md",
     "firmware/ch20.ld", "firmware/ch20_policy.h", "firmware/native_window.h",
+    "firmware/afon.c", "firmware/afon_entry.S", "firmware/afon.ld", "tests/test_afon.c",
     "firmware/ch_precapture.c", "firmware/ch_precapture.S", "firmware/ch_precapture_icon.inc",
     "firmware/ch_precapture_counter.h", "firmware/ch_precapture_icon.h",
     "firmware/ch_precapture_limit.h", "firmware/ch_precapture_publish.h",

@@ -20,20 +20,32 @@
     "sha256": "ac999f97acb1925018f1f2f17a8abbd82800328a2a6dbb110354ba075873a484"
   },
   "README.md": {
-    "bytes": 3704,
-    "sha256": "71b714eae4bb0abe2228ee0e6c74d81b83816c9532845a300357e8761211e893"
+    "bytes": 5294,
+    "sha256": "50f394075173b7dab31193bebc79feb8c0776a4485423e635e13ec422b9c4e71"
   },
   "docs/design.zh-CN.md": {
-    "bytes": 5134,
-    "sha256": "d16782175a42ae80f3ba9df711b9f0a157c6ba8f94b437f182bb25b934fbfd8d"
+    "bytes": 8385,
+    "sha256": "0cf50de02bd57a3dbcd030fa408ec0ee9663198bf4f7df9ddb74783c5a1fe7af"
   },
   "docs/validation.zh-CN.md": {
-    "bytes": 4469,
-    "sha256": "7cf25452a6eba1c8b9eeadd025758e9aa4626f47fe313209394acf99a4f10b77"
+    "bytes": 9422,
+    "sha256": "fe6f268931964acc64382b61dfe1d33ab0c2bc8e22185b8d17cbe365f52d6cbf"
+  },
+  "firmware/afon.c": {
+    "bytes": 4587,
+    "sha256": "c1b48450189384986dd95010c521beea7aabb9ccbf9020b24d575d87aecec75d"
+  },
+  "firmware/afon.ld": {
+    "bytes": 414,
+    "sha256": "460dbe3e50f09354da62cfdc2afedb2a52279cd42919629c2966c20647d60980"
+  },
+  "firmware/afon_entry.S": {
+    "bytes": 250,
+    "sha256": "8d43dad88c803b064b3aedefbc29d4c9b91d2e8a3c5c1c40108c5e155204cc74"
   },
   "firmware/ch20.ld": {
-    "bytes": 935,
-    "sha256": "5b3a6f04d0ec1a865f1716f289dc15c2e603274593861999298714c304954095"
+    "bytes": 1341,
+    "sha256": "f76721657df804c487d470c78e1ac0803ebb6e7ac02bc27ce869f648578f0995"
   },
   "firmware/ch20_policy.h": {
     "bytes": 1860,
@@ -44,12 +56,12 @@
     "sha256": "b9962907c3cdd15ec1b84b286abc6cc95e2bc52764bcf5f19599bd3ae9dabd28"
   },
   "firmware/ch_precapture.c": {
-    "bytes": 92874,
-    "sha256": "79644b2066ab7e2bcf542d43e8aa4c68482cd050913924494c2aadfaec19358e"
+    "bytes": 125139,
+    "sha256": "2df2d1cf8780cba2fa09ae68c8b48444d25341387d90807b95c864f7cc5921b8"
   },
   "firmware/ch_precapture_counter.h": {
-    "bytes": 3881,
-    "sha256": "9d491348c6b5cde7a4a3290a854e55e1873c544c9c3360fbe68264fb310fe1ee"
+    "bytes": 4027,
+    "sha256": "e8922c0a412226125cb8c64f8d2e9471fd25d37aec42af8a5c745dd158c30fec"
   },
   "firmware/ch_precapture_icon.h": {
     "bytes": 471,
@@ -76,19 +88,23 @@
     "sha256": "2462b2f75a228e58bb9a6b834882822ee6eb9b910a08c721ebeaa4b79a035132"
   },
   "tests/run.py": {
-    "bytes": 581,
-    "sha256": "f3209041b6516f17ca24aa93bc3400ad02541a27abe8ff21af0250dd92a456ce"
+    "bytes": 654,
+    "sha256": "46a3e0fb7f8978551e50cbad8403979c3e3e6748098b151a15d1df1224fc8821"
+  },
+  "tests/test_afon.c": {
+    "bytes": 2811,
+    "sha256": "25f061d3ffe6cd1edf31c28d8482f3436da87e68f1c3ef0bd0c0b8410d7eccd7"
   },
   "tests/test_ch20.c": {
-    "bytes": 3025,
-    "sha256": "fc09bbbc1243836c4aa95b2f379763e4225698e734b2e984e13cd9b5bda1f655"
+    "bytes": 7559,
+    "sha256": "56a29be39d6aacd6fc311d3419a7ce14c4cef1f0e8a7ec3e5c4b42f1de155a4b"
   },
   "tools/build.py": {
-    "bytes": 2883,
-    "sha256": "471a485852e2690eae7bf545c5e823bcb895c1ddabda047953ad435af0b4c7ac"
+    "bytes": 4704,
+    "sha256": "23977fb15ebb5b50f9805523cb02a8e0eb3d6afaef6fd708daeb2197f5b9a81a"
   },
   "tools/check_public.py": {
-    "bytes": 2628,
-    "sha256": "0395a54b6540ced4ae34cfffb313eb69659bc97bf49309aed9f71f2e6a766814"
+    "bytes": 2717,
+    "sha256": "e86cdd232046f0e097fd44d1d273a2727e5e34b87d04e89bd27599e231f8263d"
   }
 }

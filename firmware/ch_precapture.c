@@ -1,5 +1,5 @@
-/* CH20 pre-capture. Only 300 ms single RAW header assembly moves to the original
- * writer while the same native job still owns R, M and its output. */
+/* CH20 single RAW pre-capture. The original writer assembles the header
+ * while the native job still owns the request and its output. */
 #include <stddef.h>
 #include <stdint.h>
 #include "native_window.h"
@@ -91,7 +91,9 @@ struct runtime {
     struct m8_release_budget release_budget[SLOTS];
     uint32_t release_config;
     uint32_t native_budget_view; /* previous tail padding; private notification policy */
-    uint32_t blocked_contacts,reserved_SOD; /* GPIO only. Preserve all subsequent offsets. */
+    uint32_t blocked_contacts;
+    /* Former reserved_SOD, diagnostics only, modulo 2^16. */
+    uint16_t pressure_stops,stop_slots;
     uint32_t queued_full,replay_state; /* queue 0 empty,1 waiting,4 checking,2 committed,8 renewing; replay 0 idle,1 active,2 join,3 closing */
     uint64_t queued_trigger_us,replay_deadline_us,replay_hard_deadline_us;
     uint32_t replay_baseline,replay_ack;
@@ -121,7 +123,7 @@ struct anchor {
 };
 _Static_assert(sizeof(struct anchor) == 32, "CH anchor ABI");
 /* Share identical relaxed counter operations within the existing ROM budget. */
-static __attribute__((noinline)) void m82_increment(uint32_t *counter)
+static __attribute__((noinline,section(".post"))) void m82_increment(uint32_t *counter)
 {
     __atomic_fetch_add(counter,1,__ATOMIC_RELAXED);
 }
@@ -197,12 +199,15 @@ static struct runtime *runtime(void)
     __atomic_store_n(&ANCHOR->initialization, 2, __ATOMIC_RELEASE);
     return p;
 }
+static uint64_t m82_post_key(struct runtime *);
+#define M82_DRAIN(p) ((p)->log[410].followup_delta_us)
+_Static_assert(410<M81_PRIVATE_LOG_CAPACITY,"finite RAW release");
 #include "ch_precapture_counter.h"
 
 /* Each member has one JPEG bit followed by one RAW bit. Keep the existing
  * mask layout for IDs 1 and 2; original camera ID 0 has its own pair. */
 #define RAW_MEMBER_BITS ((1u << 1) | (1u << 3) | (1u << 5))
-static uint32_t identifier_bit(uint32_t id)
+static __attribute__((noinline,section(".slow"))) uint32_t identifier_bit(uint32_t id)
 {
     uint32_t card=(id>>29)&3,type=id&15;
     if(card==3 || (type!=0 && type!=2))return 0;
@@ -228,7 +233,7 @@ static int commit_entry(struct runtime *p,struct pending_plan *e,uint64_t trigge
     return 1;
 }
 static int slots_idle(struct runtime *p);
-static int m81_capture_owned(struct runtime *p)
+static __attribute__((noinline,optimize("optimize-sibling-calls"))) int m81_capture_owned(struct runtime *p)
 {
     if(!p)return 0;
     if(p->half || p->full || p->synthetic || p->precycle || p->pending_half_release || p->queued_full || p->replay_state || p->half_close_ack || p->counter_active || p->counter_busy)return 1;
@@ -237,10 +242,17 @@ static int m81_capture_owned(struct runtime *p)
 /* Only an actually held or retiring PRE generation needs delayed activity.
  * Ordinary native FS sync must retain its begin-before-FS-mutex ordering.
  * This check reads existing ownership only and calls no native service. */
+/* R17. Only the worker selects a native held re-contact, after
+ * a real 1C, retirement and the queued-full claim. The original number
+ * call is acknowledged ONLY on success. Keep the producer pin throughout.
+ * 0 private/default, 1 native waiting, 2 native number succeeded. */
+#define M82_NATIVE_RECONTACT(p) ((p)->log[20].followup_delta_us)
+_Static_assert(offsetof(struct runtime,log[20].followup_delta_us)==7836,"recontact ABI");
 uint32_t m8_sync_defer_activity(void)
 {
     struct runtime *p=counter_runtime();
-    return p && ANCHOR->bytes==sizeof *p && m81_capture_owned(p);
+    return p && ANCHOR->bytes==sizeof *p &&
+        !__atomic_load_n(&M82_NATIVE_RECONTACT(p),__ATOMIC_ACQUIRE) && m81_capture_owned(p);
 }
 static uint32_t checked_mask(const uint32_t *plan,int strict)
 {
@@ -266,7 +278,7 @@ static uint32_t ordinary_CH_plan(const uint32_t *plan)
     return checked_mask(plan,1);
 }
 
-static __attribute__((noinline,optimize("optimize-sibling-calls"))) int m81_bind_registration(struct runtime *,struct pending_plan *);
+static __attribute__((noinline,section(".post"),optimize("optimize-sibling-calls"))) int m81_bind_registration(struct runtime *,struct pending_plan *);
 static void m81_close_cut(struct runtime *,uint64_t);
 
 /* The complete native 40869110 frame owns one pin. Save the high
@@ -275,9 +287,70 @@ static void m81_close_cut(struct runtime *,uint64_t);
 uintptr_t m8_number_reserve(void)
 {
     struct runtime *p = counter_runtime();
-    if (!p) return 0;
+    if (!m81_capture_owned(p)) return 0;
     uint32_t old=__atomic_fetch_add(&p->registering,1,__ATOMIC_ACQ_REL);
     return (uintptr_t)p | (old>>31);
+}
+
+/* Preserve the native pin across this check AND the original call.
+ * A successful serialized write in THIS generation is needed. All earlier
+ * private files must already have a real number, or be fully retired.
+ * Ignore no in-flight publisher, failed plan or undecided cancellation.
+ * The next edge must qualify anew. Never wait under the native number lock. */
+#define M82_POST(p) ((p)->log[21].followup_delta_us)
+#define M82_DIRECT_FILE(p) ((p)->log[22].followup_delta_us)
+#define M82_ORDERED(p) ((p)->log[23].followup_delta_us)
+#define POST_CODE __attribute__((section(".post"),noinline))
+/* The serialized writer owns the trigger pair. A nonzero generation
+ * publishes it. Do not retarget it on another full in this same half. */
+static POST_CODE uint64_t m82_post_key(struct runtime *p)
+{
+    if(!p || !p->precycle || !__atomic_load_n(&M82_POST(p),__ATOMIC_ACQUIRE)
+       || M82_POST(p)!=p->generation)return 0;
+    return ((uint64_t)p->log[25].followup_delta_us<<32) | p->log[24].followup_delta_us;
+}
+/* One real native allocation per cell. The serial and R must still
+ * match that request at the original serialized writer. A live collision
+ * keeps the new request on the ordinary delayed path. The log writes its
+ * other six fields only. No full-up, half-up or generation clears a cell. */
+#define CELL(p,r) (&(p)->log[26+6*(read32(r)&63u)])
+#define WORD(c,i) ((c)[i].followup_delta_us)
+_Static_assert(26+6*64<=M81_PRIVATE_LOG_CAPACITY,"native post ledger");
+static POST_CODE void m82_post_bind(struct runtime *p,
+                                               uintptr_t r,uint32_t id,uint64_t key)
+{
+    struct frame_receipt *c=CELL(p,r);
+    WORD(c,1)=read32(r);WORD(c,2)=(uint32_t)r;WORD(c,3)=r>>32;
+    WORD(c,4)=(uint32_t)key;WORD(c,5)=key>>32;
+    __atomic_store_n(&WORD(c,0),id,__ATOMIC_RELEASE);
+    m82_increment(&M82_DIRECT_FILE(p));
+}
+static POST_CODE uint64_t m82_post_claim(struct runtime *p,uintptr_t r,uint32_t id)
+{
+    if(!r || !p || !id)return 0;
+    struct frame_receipt *c=CELL(p,r);
+    if(__atomic_load_n(&WORD(c,0),__ATOMIC_ACQUIRE)!=id || WORD(c,1)!=read32(r) ||
+       WORD(c,2)!=(uint32_t)r || WORD(c,3)!=r>>32)return 0;
+    uint64_t key=((uint64_t)WORD(c,5)<<32)|WORD(c,4);
+    __atomic_store_n(&WORD(c,0),0,__ATOMIC_RELEASE);
+    return key;
+}
+static __attribute__((section(".slow"),noinline)) int m82_post_open(struct runtime *p)
+{
+    uint64_t active=m82_post_key(p);
+    if(!active || !p->counter_active || p->faults || p->release_config!=UINT32_MAX)return 0;
+    if(__atomic_load_n(&M82_DRAIN(p),__ATOMIC_ACQUIRE)!=p->generation &&
+       (!p->half || p->pending_half_release || p->queued_full || p->replay_state ||
+        !__atomic_load_n(&p->full,__ATOMIC_ACQUIRE)))return 0;
+    uint64_t key=__atomic_load_n(&p->trigger_us,__ATOMIC_ACQUIRE);
+    for(unsigned i=0;i<SLOTS;i++){
+        uint32_t state=__atomic_load_n(&p->pending[i].phase,__ATOMIC_ACQUIRE);
+        if(state && state!=4 && state!=5)return 0;
+    }
+    return key==active && __atomic_load_n(&p->registering,__ATOMIC_ACQUIRE)==1 &&
+        key==__atomic_load_n(&p->trigger_us,__ATOMIC_ACQUIRE) &&
+        (__atomic_load_n(&p->full,__ATOMIC_ACQUIRE) ||
+         __atomic_load_n(&M82_DRAIN(p),__ATOMIC_ACQUIRE)==p->generation);
 }
 
 uint32_t m8_delayed_number(uint32_t slot, const void *argument1, const void *argument2,
@@ -292,6 +365,21 @@ uint32_t m8_delayed_number(uint32_t slot, const void *argument1, const void *arg
         return M8_DIRECT(0x408696b0, number_api)(slot, argument1, argument2, provider,
                                           prefix, directory, plan);
     if (ticket & 1) goto unavailable;
+    uintptr_t r=(uintptr_t)plan-0x14;
+    if(mask==32 && plan[0]==1 && m82_post_open(p) &&
+       !__atomic_load_n(&WORD(CELL(p,r),0),__ATOMIC_ACQUIRE)){
+        uint64_t key=m82_post_key(p);
+        uint32_t rc=M8_DIRECT(0x408696b0, number_api)(slot,argument1,argument2,provider,
+                                                      prefix,directory,plan);
+        if(rc==NATIVE_OK)m82_post_bind(p,r,plan[2],key);
+        return rc;
+    }
+    if (__atomic_load_n(&M82_NATIVE_RECONTACT(p),__ATOMIC_ACQUIRE)) {
+        uint32_t rc=M8_DIRECT(0x408696b0, number_api)(slot,argument1,argument2,provider,
+                                                     prefix,directory,plan);
+        if(rc==NATIVE_OK)__atomic_store_n(&M82_NATIVE_RECONTACT(p),2,__ATOMIC_RELEASE);
+        return rc;
+    }
     for (unsigned i = 0; i < SLOTS; i++) {
         struct pending_plan *entry = &p->pending[i];
         uint32_t expected = 0;
@@ -340,24 +428,25 @@ unavailable:
     return NATIVE_OK + 9;
 }
 
-/*151 status-only carries no R/F/sequence. Observe it globally; never
- * assign its completion clock to the oldest request. FIFO identity is unproven. */
+/*151 status-only carries no R/F/sequence. Observe only while PRE owns
+ * work. Never assign its clock to the oldest request. FIFO identity is unproven. */
 void m8_source_complete(uint32_t status)
 {
+    if(!(status&2))return;
     struct runtime *p=counter_runtime();
-    if(!p || !(status&2))return;
+    if(!m81_capture_owned(p))return;
     m82_event(p,41); /* unbound native notification, not photo completion */
 }
 
-static uint32_t allocate_number(struct pending_plan *entry)
+static POST_CODE uint32_t allocate_number(struct pending_plan *entry,uint32_t *plan)
 {
     M8_DIRECT(0x408786c4,void (*)(uintptr_t,uint32_t,uint32_t))(UINT64_C(0xa04ad1f30),200,50);
     uint32_t result=M8_DIRECT(0x408696b0,uint32_t (*)(uint32_t,const void*,const void*,uintptr_t,const void*,const void*,uint32_t*))
-        (entry->slot,entry->argument1,entry->argument2,entry->provider,entry->prefix,entry->directory,(uint32_t*)entry->plan);
-    if(result==NATIVE_OK)M8_DIRECT(0x40871eec,uint32_t (*)(uint32_t,void*))(entry->shadow,(void*)entry->plan);
+        (entry->slot,entry->argument1,entry->argument2,entry->provider,entry->prefix,entry->directory,plan);
+    if(result==NATIVE_OK)M8_DIRECT(0x40871eec,uint32_t (*)(uint32_t,void*))(entry->shadow,plan);
     M8_DIRECT(0x40878744,void (*)(uintptr_t))(UINT64_C(0xa04ad1f30));
     if(result!=NATIVE_OK)return result;
-    M8_DIRECT(0x408699c8,void (*)(uint32_t,void*,uintptr_t,const void*))(entry->slot,(void*)entry->plan,entry->provider,entry->directory);
+    M8_DIRECT(0x408699c8,void (*)(uint32_t,void*,uintptr_t,const void*))(entry->slot,plan,entry->provider,entry->directory);
     return result;
 }
 static int m81_cut_matches(const struct m81_registration_cut *c,
@@ -392,11 +481,11 @@ static int m81_bind_at(struct runtime *p,struct pending_plan *e,int trace)
     if(trace && !before && e->disposition==1)receipt(p,e,43);
     return e->disposition==1;
 }
-static __attribute__((noinline,optimize("optimize-sibling-calls"))) int m81_bind_registration(struct runtime *p,struct pending_plan *e)
+static __attribute__((noinline,section(".post"),optimize("optimize-sibling-calls"))) int m81_bind_registration(struct runtime *p,struct pending_plan *e)
 {
     return m81_bind_at(p,e,1);
 }
-static void m81_close_cut(struct runtime *p,uint64_t closed)
+static __attribute__((noinline,section(".slow"))) void m81_close_cut(struct runtime *p,uint64_t closed)
 {
     uint64_t key=__atomic_load_n(&p->trigger_us,__ATOMIC_ACQUIRE);
     if(!key)return;
@@ -424,7 +513,7 @@ static uint32_t member_identifier(struct pending_plan *entry,uint32_t bit)
  * the contiguous header allocation. Only native codes0/1 are metadata. */
 static uint16_t little16(const uint8_t *p)
 {return (uint16_t)p[0]|(uint16_t)((uint16_t)p[1]<<8);}
-static uint32_t little32(const uint8_t *p)
+static POST_CODE uint32_t little32(const uint8_t *p)
 {return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
 struct nef_span {uint64_t address;uint32_t bytes,padding;};
 struct nef_part {uint8_t *head;uint32_t offset,bytes,code;};
@@ -572,6 +661,15 @@ uint32_t m8_before_RAW_compose(uintptr_t R,uint32_t *packet,uint32_t fmt,uintptr
     (void)packet;return 1;
 }
 
+static __attribute__((noinline,section(".slow"))) int m82_live_key(struct runtime *p,uint64_t key)
+{
+    for(unsigned j=0;j<64;j++){
+        struct frame_receipt *c=&p->log[26+6*j];
+        if(__atomic_load_n(&WORD(c,0),__ATOMIC_ACQUIRE) &&
+           (((uint64_t)WORD(c,5)<<32)|WORD(c,4))==key)return 1;
+    }
+    return 0;
+}
 static struct m8_series_group *series_group(struct runtime *p,uint64_t trigger,uint32_t card)
 {
     struct m8_series_group *free=0;
@@ -579,11 +677,11 @@ static struct m8_series_group *series_group(struct runtime *p,uint64_t trigger,u
         struct m8_series_group *g=&p->series_group[card][n];
         if(g->trigger==trigger)return g;
         if(!g->trigger){if(!free)free=g;continue;}
-        if(g->trigger==__atomic_load_n(&p->trigger_us,__ATOMIC_ACQUIRE))continue;
+        if(g->trigger==__atomic_load_n(&p->trigger_us,__ATOMIC_ACQUIRE) || g->trigger==m82_post_key(p))continue;
         int live=0;
         for(unsigned k=0;k<SLOTS;k++)if(__atomic_load_n(&p->pending[k].phase,__ATOMIC_ACQUIRE) &&
             p->series_frame[k].trigger==g->trigger){live=1;break;}
-        if(!live && !free)free=g;
+        if(!live && !free && !m82_live_key(p,g->trigger))free=g;
     }
     if(free)*free=(struct m8_series_group){trigger,0,0};
     return free;
@@ -591,9 +689,8 @@ static struct m8_series_group *series_group(struct runtime *p,uint64_t trigger,u
 /* Native serialized photo writer owns packet and M until its descriptor and
  * R completion. Both original header/close consumers read M+118/11c/120.
  * A precomposed NEF additionally needs its serialized 0056 rebound. */
-uint32_t m8_prepare_series(struct runtime *p,struct pending_plan *entry,uint32_t *packet,uint8_t *tag)
+uint32_t m8_prepare_series(struct runtime *p,struct m8_series_frame *frame,uint32_t *packet,uint8_t *tag)
 {
-    struct m8_series_frame *frame=&p->series_frame[entry-p->pending];
     if(!frame->trigger)return 1; /* ordinary CH: retain original grouping */
     uintptr_t meta=*(const uintptr_t*)((uint8_t*)packet+8);
     /* Capture-only historical component fixtures omit M; they do not qualify
@@ -616,9 +713,8 @@ uint32_t m8_prepare_series(struct runtime *p,struct pending_plan *entry,uint32_t
     if(tag){m8_series_store(tag+4,binding->first);m8_series_store(tag+8,binding->ordinal);}
     return 1;
 }
-void m8_finish_series(struct runtime *p,struct pending_plan *entry,uint32_t *packet,uint32_t rc)
+POST_CODE void m8_finish_series(struct runtime *p,struct m8_series_frame *frame,uint32_t *packet,uint32_t rc)
 {
-    struct m8_series_frame *frame=&p->series_frame[entry-p->pending];
     uintptr_t meta=*(const uintptr_t*)((uint8_t*)packet+8);
     if(!frame->trigger || !meta)return;
     uint32_t card=(packet[0]>>29)&3;if(card>2)return;
@@ -660,7 +756,7 @@ static void member_done(struct runtime *p,struct pending_plan *entry,
  * request release remain native; they also cover earlier real writes. */
 /* Only the five callers whose existing inactive result is NULL. */
 #define m82_active_runtime counter_runtime
-uint32_t m8_file_activity_begin(uint32_t handle,uintptr_t R)
+__attribute__((noinline,section(".slow"))) uint32_t m8_file_activity_begin(uint32_t handle,uintptr_t R)
 {
     {
         struct runtime *p=m82_active_runtime();
@@ -683,6 +779,85 @@ static void committed_file_activity(uint32_t identifier)
 }
 
 #include "ch_precapture_publish.h"
+
+/* Execute only on the serialized writer after an accepted, single RAW.
+ * PRE selection and actual registration are prior conditions. Revisit
+ * pending plans in immutable registration order, never by array index.
+ * No call while a registration is publishing. No synthetic success.
+ * A new request sees either a blocking phase or real completed numbers. */
+static POST_CODE void m82_spool(struct runtime *p,struct pending_plan *first)
+{
+    uint64_t key=p->series_frame[first-p->pending].trigger;
+    if(!key || p->window_us!=1000000 || !p->precycle ||
+       plan_mask((const uint32_t *)first->plan)!=32 ||
+       (m82_post_key(p) && key!=m82_post_key(p)))return;
+    for(unsigned n=0;n<SLOTS;n++){
+        if(!p->full || !p->half || p->pending_half_release || p->faults ||
+           key!=__atomic_load_n(&p->trigger_us,__ATOMIC_ACQUIRE))return;
+        struct pending_plan *next=0;
+        for(unsigned k=0;k<SLOTS;k++){
+            struct pending_plan *e=&p->pending[k];
+            uint32_t phase=__atomic_load_n(&e->phase,__ATOMIC_ACQUIRE);
+            if(!phase || phase==4 || phase==5)continue;
+            if(phase!=2 || __atomic_load_n(&e->disposition,__ATOMIC_ACQUIRE)!=1 ||
+               p->series_frame[k].trigger!=key || e->generation!=p->generation ||
+               e->writer_ready || e->requested_us<first->requested_us)return;
+            if(!next || e->requested_us<next->requested_us ||
+               (e->requested_us==next->requested_us && e->sequence<next->sequence))next=e;
+        }
+        if(__atomic_load_n(&p->registering,__ATOMIC_ACQUIRE))return;
+        if(!next){
+            if(M82_POST(p)!=p->generation){
+                p->log[24].followup_delta_us=(uint32_t)key;
+                p->log[25].followup_delta_us=(uint32_t)(key>>32);
+                __atomic_store_n(&M82_POST(p),p->generation,__ATOMIC_RELEASE);
+            }
+            return;
+        }
+        const uint32_t *original=(const uint32_t*)next->plan;
+        if(original[0]!=1 || original[1]!=1 || original[2]!=2 || !m8_limit_admit(p,next) ||
+           next->sequence!=read32(next->R))return;
+        uint32_t free=2;
+        if(!__atomic_compare_exchange_n(&next->phase,&free,3,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return;
+        /* Never mutate a plan behind the RAW producer. 40871EEC stores
+         * its shadow after both plan rows at +0x1c. Preserve both real
+         * outputs in this exclusive slot until the actual writer owns R. */
+        uint32_t local[16]={0};
+        copy(local,original,9*sizeof(uint32_t));
+        uint32_t rc=allocate_number(next,local);
+        if(rc==NATIVE_OK && (identifier_bit(local[2])!=32 || !m8_series_file(local[2])))rc=3;
+        if(rc==NATIVE_OK) {
+            next->slot=local[2];
+            next->argument1[0]=1;
+            next->shadow=local[7];
+        }
+        p->members[next-p->pending].allocation_result=rc;
+        receipt(p,next,18);
+        if(rc!=NATIVE_OK)m82_increment(&p->faults);
+        else m82_increment(&M82_ORDERED(p));
+        __atomic_store_n(&next->phase,rc==NATIVE_OK?5:7,__ATOMIC_RELEASE);
+        if(rc!=NATIVE_OK)return;
+    }
+}
+
+static POST_CODE uint32_t m82_native_post_file(struct runtime *p,uint64_t active,
+                            uint32_t kind,uint32_t flags,uint32_t *packet,uintptr_t R)
+{
+    /* Only real, already numbered RAW files reach this path. The native
+     * writer still owns R and metadata. Preserve the first actual file
+     * of the committed release in both metadata and the output NEF. */
+    struct m8_series_frame frame={.trigger=active};
+    uint8_t *tag=0,*info=raw_fileinfo(packet,&tag);
+    if(!info || identifier_bit(packet[0])!=32 || read32(R+0x1c)!=packet[0] ||
+       !counter_commit(p,*(const uintptr_t*)((uint8_t*)packet+8)) ||
+       !m8_prepare_series(p,&frame,packet,tag) || !m8_publish_raw_identity(packet,info,tag)){
+        m8_finish_series(p,&frame,packet,3);m82_increment(&p->faults);return 3;
+    }
+    uint32_t rc=m8_parent_file_writer(kind,flags,packet,R);
+    m8_finish_series(p,&frame,packet,rc);
+    if(rc)m82_increment(&p->faults);
+    return rc;
+}
 
 uint32_t m8_delayed_writer(uint32_t kind,uint32_t flags,uint32_t *packet,uintptr_t R)
 {
@@ -780,7 +955,8 @@ uint32_t m8_delayed_writer(uint32_t kind,uint32_t flags,uint32_t *packet,uintptr
         if(__atomic_compare_exchange_n(&entry->phase,&expected,3,0,
                                        __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
             int admitted=m8_limit_admit(p,entry);
-            uint32_t rc=admitted?allocate_number(entry):1;
+            uint32_t rc=admitted?allocate_number(entry,(uint32_t*)entry->plan):1;
+            entry->argument1[0]=0;
             members->allocation_result=rc;
             if(admitted && rc!=NATIVE_OK)m82_increment(&p->faults);
             if(!admitted)receipt(p,entry,23);
@@ -794,6 +970,12 @@ uint32_t m8_delayed_writer(uint32_t kind,uint32_t flags,uint32_t *packet,uintptr
         if(state==6){member_done(p,entry,members,bit,1,1);return 1;}
         if(state==7){uint32_t rc=members->allocation_result;member_done(p,entry,members,bit,rc,0);return rc;}
         if(state!=5){p->faults++;member_done(p,entry,members,bit,3,0);return 3;}
+        /* Only a single RAW that has already returned from the real
+         * allocator carries a valid DCF in slot instead of a slot index. */
+        uint32_t *live=(uint32_t*)entry->plan;
+        if(bit==32 && entry->argument1[0]==1 && live[0]==1 && live[1]==1 && live[2]==2 && m8_series_file(entry->slot)){
+            live[2]=entry->slot;live[7]=entry->shadow;
+        }
         uint32_t id=member_identifier(entry,bit);
         if(!id || (type==2 && (!info || !bind_raw_fileinfo(info,id)))){
             p->faults++;member_done(p,entry,members,bit,3,0);return 3;
@@ -807,7 +989,7 @@ uint32_t m8_delayed_writer(uint32_t kind,uint32_t flags,uint32_t *packet,uintptr
         const uint32_t *plan=(const uint32_t*)entry->plan;
         uintptr_t meta=*(const uintptr_t*)((uint8_t*)packet+8);
         if(!counter_commit(p,meta)) {p->faults++;member_done(p,entry,members,bit,3,0);return 3;}
-        if(!m8_prepare_series(p,entry,packet,series)) {
+        if(!m8_prepare_series(p,&p->series_frame[i],packet,series)) {
             p->faults++;member_done(p,entry,members,bit,3,0);return 3;
         }
         if(meta) {
@@ -817,17 +999,21 @@ uint32_t m8_delayed_writer(uint32_t kind,uint32_t flags,uint32_t *packet,uintptr
         }
         const uint8_t *modified_series=(p->series_frame[i].trigger && meta)?series:0;
         if(!m8_publish_raw_identity(packet,info,modified_series)) {
-            m8_finish_series(p,entry,packet,3);
+            m8_finish_series(p,&p->series_frame[i],packet,3);
             p->faults++;member_done(p,entry,members,bit,3,0);return 3;
         }
         if(info)receipt(p,entry,20);
           committed_file_activity(id);
         uint32_t rc=m8_parent_file_writer(kind,flags,packet,R);
-        m8_finish_series(p,entry,packet,rc);
+        m8_finish_series(p,&p->series_frame[i],packet,rc);
+        if(!rc && bit==32)m82_spool(p,entry);
         if(rc)m82_increment(&p->faults);
         member_done(p,entry,members,bit,rc,0);
         return rc;
     }
+    uint64_t active=m82_post_claim(p,R,packet[0]);
+    if(active)
+        return m82_native_post_file(p,active,kind,flags,packet,R);
     return m8_parent_file_writer(kind,flags,packet,R);
 }
 
@@ -900,32 +1086,40 @@ static int CH_scope(void){
 __asm__(".global m8_ui_native_refresh\n.hidden m8_ui_native_refresh\n.set m8_ui_native_refresh,0x4041c52c");
 __asm__(".global m8_icon_refresh_scope\n.hidden m8_icon_refresh_scope\n.set m8_icon_refresh_scope,CH_scope\n.global m8_ui_original_setter\n.hidden m8_ui_original_setter\n.set m8_ui_original_setter,0x404075b4\n.global m8_ui_register_slot\n.hidden m8_ui_register_slot\n.set m8_ui_register_slot,0x403d2008");
 /* Both AF queries and all three priority applications stay stock. */
-static int native_gate(void)
+/* Only the final return to stock may tolerate the menu masks
+ * observed under write pressure. Never grant PRE/replay an exception. */
+static __attribute__((noinline,section(".slow"))) int m82_gate_scan(int handback)
 {
     uintptr_t b=UINT64_C(0xa03da68d0);
     if(read32(b+0x20)!=131 || read32(b+0x48)!=131)return 0;
     const volatile uint32_t *a=*(const volatile uint32_t **)(b+0x28);
     const volatile uint32_t *e=*(const volatile uint32_t **)(b+0x50);
-    for(unsigned i=0;i<5;i++)if(a[i]&e[i]&(i==4?7u:UINT32_MAX))return 0;
+    if(!a || !e)return 0;
+    for(unsigned i=0;i<5;i++) {
+        uint32_t bits=a[i]&e[i]&(i==4?7u:UINT32_MAX);
+        if(!bits)continue;
+        if(!handback || i!=2 || (bits!=0x04000000u && bits!=0x04000004u))return 0;
+    }
     return !read32(UINT64_C(0xa03da6b6c)) &&
            !(read32(UINT64_C(0xa03d87f20))&4) &&
            read32(UINT64_C(0xa03d77cbc))==read32(UINT64_C(0xa03d77d28));
 }
+static inline int native_gate(void){return m82_gate_scan(0);}
 static int slots_idle(struct runtime *p)
 {
     for(unsigned i=0;i<SLOTS;i++)
         if(__atomic_load_n(&p->pending[i].phase,__ATOMIC_ACQUIRE))return 0;
     return 1;
 }
-static int pending_resolved(struct runtime *p)
+static __attribute__((noinline,optimize("optimize-sibling-calls"))) int pending_resolved(struct runtime *p)
 {
     return !__atomic_load_n(&p->registering,__ATOMIC_ACQUIRE) && slots_idle(p);
 }
-static __attribute__((noinline)) int m82_sources_idle(struct runtime *p)
+static __attribute__((noinline,optimize("optimize-sibling-calls"))) int m82_sources_idle(struct runtime *p)
 {
     return pending_resolved(p) && !read32(UINT64_C(0xa03d99160));
 }
-static __attribute__((noinline)) int m82_joined(struct runtime *p)
+static __attribute__((noinline,optimize("optimize-sibling-calls"))) int m82_joined(struct runtime *p)
 {
     return m82_sources_idle(p) && native_gate();
 }
@@ -933,7 +1127,7 @@ static __attribute__((noinline)) int m82_joined(struct runtime *p)
  * state cannot accept a fresh train. A zero here only permits an
  * attempt, not a promise of admission. Never fence the old 1C,
  * the original physical half press or a real shutter release. */
-static inline int m82_engine_idle(void)
+static __attribute__((noinline,section(".slow"))) int m82_engine_idle(void)
 {
     /* CE18 may outlive DB10. Do not launch PRE or commit replay over
      * an outstanding native callback. This is not a release condition. */
@@ -942,11 +1136,15 @@ static inline int m82_engine_idle(void)
 }
 /* Check every offer, including the first and a delayed re-entry.
  * The real key and the release path do not owe PRE a quiet interval. */
-static __attribute__((noinline)) int m82_auto_ready(struct runtime *p)
+static __attribute__((noinline,optimize("optimize-sibling-calls"))) int m82_native_idle(void)
 {
-    if(!m82_joined(p) || !m82_engine_idle())return 0;
+    if(!m82_engine_idle())return 0;
     const uintptr_t db=UINT64_C(0xa03d9db10);
     return !(read32(db+0x10)|read32(db+0x20)|read32(db+0x24));
+}
+static __attribute__((noinline,optimize("optimize-sibling-calls"))) int m82_auto_ready(struct runtime *p)
+{
+    return m82_joined(p) && m82_native_idle();
 }
 static inline int m81_restore_ready(struct runtime *p)
 {
@@ -1031,6 +1229,8 @@ static __attribute__((noinline)) void m81_finish_cancel(struct runtime *p)
 static __attribute__((noinline)) void m82_new_half(struct runtime *p,uint32_t line)
 {
     __atomic_store_n(&p->cancel_focus_generation,0,__ATOMIC_RELEASE);
+    /* Incrementing generation revokes the old key. Retain the last
+     * successfully numbered generation solely for one adjacent re-press. */
     uint32_t next=__atomic_add_fetch(&p->generation,1,__ATOMIC_ACQ_REL);
     if(next==M82_ISSUING || !next) {
         next=1;
@@ -1047,7 +1247,7 @@ static __attribute__((noinline)) void m82_new_half(struct runtime *p,uint32_t li
      * submitted its event. This does not assert that Key1A has run. */
     p->native_half_closed=0;
     m8_original_GPIO_input(line,1);
-    __atomic_store_n(&p->start_ticket,next,__ATOMIC_RELEASE);
+    __atomic_store_n(&p->start_ticket,p->window_us ? next : 0,__ATOMIC_RELEASE);
 }
 /* Only this worker can move 1 -> 4. Full-up may revoke either
  * state before the final CAS. Never requeue over a newer down.
@@ -1092,14 +1292,14 @@ static __attribute__((noinline)) int m82_claim(struct runtime *p,uint32_t replac
         }
     return 0;
 }
-static __attribute__((noinline)) int m82_replay_ready(struct runtime *p)
+static __attribute__((noinline)) int m82_replay_ready(struct runtime *p,int permit)
 {
     uint32_t expect=M82_CHECKING;
     uint32_t next=0;
     uint64_t at=now_us();
     uint64_t trigger=m82_press(p,at);
     if (__atomic_load_n(&p->full,__ATOMIC_ACQUIRE) || at-trigger<UINT64_C(2000000))
-        next=m82_engine_idle() ? M82_COMMITTED : 1;
+        next=permit && m82_engine_idle() ? M82_COMMITTED : 1;
     if (!__atomic_compare_exchange_n(&p->queued_full,&expect,next,0,
                                      __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return 0;
     if (!next) {
@@ -1109,6 +1309,13 @@ static __attribute__((noinline)) int m82_replay_ready(struct runtime *p)
     if(next!=M82_COMMITTED)return 0;
     __atomic_store_n(&p->queued_trigger_us,trigger,__ATOMIC_RELEASE);
     return 1;
+}
+static __attribute__((noinline)) int m82_take_full(struct runtime *p,int permit)
+{
+    uint32_t q=1;
+    return __atomic_compare_exchange_n(&p->queued_full,&q,M82_CHECKING,0,
+                                       __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE) &&
+           m82_replay_ready(p,permit);
 }
 /* Counts and delay are diagnostic, never completion. Observe a sustained
  * phase-4 wait twice with unchanged registration progress. No threshold
@@ -1129,13 +1336,327 @@ static int m82_stalled(struct runtime *p,uint32_t *previous)
     } else *previous=UINT32_MAX;
     return 0;
 }
+/* The last word of each log record after log[0] was unused.
+ * receipt() never touches that word. Keep every ABI offset, including the
+ * first release delta, unchanged. Diagnostic words never authorize a shot. */
+#define M82_BUDGET(p,i) ((p)->log[i].followup_delta_us)
+_Static_assert(offsetof(struct runtime, log[1].followup_delta_us)==7076, "budget ABI");
+#define SLOW_CODE __attribute__((noinline,section(".slow")))
+/* Ordered r2. Passive watch around original refresh. Do not hold any
+ * private resource across a native callback. A refresh straddling a
+ * threshold change asks the worker for one later factory re-evaluation.
+ * No firmware gate bits are accessed here. Keep original x0 result. */
+__asm__(".pushsection .slow,\"ax\",%progbits\n"
+        ".p2align 2\n"
+        ".global m82_factory_refresh\n"
+        "m82_factory_refresh:\n"
+        "  sub sp, sp, #0x30\n"
+        "  b m82_resume_refresh\n"
+        ".popsection\n");
+extern uint64_t m82_factory_refresh(uint64_t);
+SLOW_CODE uint64_t m82_refresh_watch(uint64_t arg)
+{
+    struct runtime *p=counter_runtime();
+    if (!p || ANCHOR->bytes!=sizeof *p) return m82_factory_refresh(arg);
+    uint32_t before=__atomic_load_n(&M82_BUDGET(p,9),__ATOMIC_ACQUIRE);
+    uint64_t ret=m82_factory_refresh(arg);
+    if(before!=__atomic_load_n(&M82_BUDGET(p,9),__ATOMIC_ACQUIRE))
+        __atomic_store_n(&M82_BUDGET(p,10),1,__ATOMIC_RELEASE);
+    return ret;
+}
+/* R6. The native AF handler has already run. Decline only NEW AF
+ * aliases into PRE once quarantined. The AF release path must still
+ * drain pre-existing sources and true GPIO contacts retain both edges.
+ * Check after CH_scope, which can call out to the setting services. */
+SLOW_CODE int m82_af_live(void)
+{
+    struct runtime *p=counter_runtime();
+    if(!p)return 1;
+    uint32_t t=__atomic_load_n(&p->task_state,__ATOMIC_ACQUIRE);
+    return t<=2 && !__atomic_load_n(&p->blocked_contacts,__ATOMIC_ACQUIRE);
+}
+SLOW_CODE int m82_af_scope(void)
+{
+    return CH_scope() && m82_af_live();
+}
+/* A previously owned generation must consume its paired edges
+ * and finish its writers, even if the menu or release mode changed.
+ * No unowned OFF edge enters contact coalescing or runtime allocation. */
+SLOW_CODE int m82_gpio_direct(uint64_t level)
+{
+    if(level && CH_scope())return 0;
+    struct runtime *p=counter_runtime();
+    return !p || (!p->blocked_contacts && !M82_BUDGET(p,11) &&
+                  !p->start_ticket && !m81_capture_owned(p));
+}
+/* Called outside factory resource locks, before a new full or on tick. A real
+ * full-down that won the admission CAS owns the release and the cut.
+ * Revoke only an uncommitted rolling hold. Never edit slot disposition
+ * or issue a synthetic half-up before the real owners have drained. */
+static SLOW_CODE void m82_recheck_scope(struct runtime *p)
+{
+    if((p->queued_full!=1 && (!p->synthetic || p->full ||
+           !p->precycle || p->pending_half_release)) || CH_scope())return;
+    uint32_t q=1;
+    if(__atomic_compare_exchange_n(&p->queued_full,&q,0,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+        m82_event(p,50);
+        return;
+    }
+    if(!p->synthetic || !p->precycle || p->full || p->pending_half_release ||
+       !m81_decide(&p->icon.admission,M81_REVOKED))return;
+    uint32_t expected=0;
+    if(!__atomic_compare_exchange_n(&p->pending_half_release,&expected,2,0,
+                                   __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return;
+    m82_event(p,51);
+    m8_original_GPIO_input(read32(UINT64_C(0xa03da6a5c)),0);
+    __atomic_store_n(&p->pending_half_release,1,__ATOMIC_RELEASE);
+}
+static SLOW_CODE uint32_t m82_owned_hold(struct runtime *p)
+{
+    if(__atomic_load_n(&p->task_state,__ATOMIC_ACQUIRE)!=2 ||
+       !__atomic_load_n(&p->full,__ATOMIC_ACQUIRE) ||
+       !__atomic_load_n(&p->precycle,__ATOMIC_ACQUIRE) ||
+       !__atomic_load_n(&p->synthetic,__ATOMIC_ACQUIRE) ||
+       !__atomic_load_n(&p->native_started,__ATOMIC_ACQUIRE) ||
+       !(__atomic_load_n(&p->raw_epoch,__ATOMIC_ACQUIRE)&1) ||
+       __atomic_load_n(&p->start_ticket,__ATOMIC_ACQUIRE) ||
+       __atomic_load_n(&p->pending_half_release,__ATOMIC_ACQUIRE) ||
+       __atomic_load_n(&p->queued_full,__ATOMIC_ACQUIRE) ||
+       __atomic_load_n(&p->replay_state,__ATOMIC_ACQUIRE) ||
+       !__atomic_load_n(&p->trigger_us,__ATOMIC_ACQUIRE))return 0;
+    return __atomic_load_n(&p->generation,__ATOMIC_ACQUIRE);
+}
+static SLOW_CODE int m82_raw_pool(void)
+{
+    return !read32(UINT64_C(0xa041cecf0)) && !read32(UINT64_C(0xa03d9d228)) &&
+           !read32(UINT64_C(0xa03d9d24c)) &&
+           *(volatile uint8_t *)UINT64_C(0xa03d9d220) &&
+           *(volatile uint8_t *)UINT64_C(0xa03d9d065);
+}
+/* R8 experiment. An in-flight next request can outlive the last
+ * descriptor. Leave factory free-space arithmetic alone in this narrow
+ * phase. No permission to close, resume or retire anything is inferred.
+ * Sample the serial and engine again. No lock or service in this probe. */
+static SLOW_CODE int m82_pending_frame(void)
+{
+    const uintptr_t db=UINT64_C(0xa03d9db10);
+    if(read32(UINT64_C(0xa03d9912c))!=4)return 0;
+    uint32_t current=read32(UINT64_C(0xa03da6bc4));
+    return current!=UINT32_MAX && current+1==read32(UINT64_C(0xa03da6bd0)) &&
+           read32(db+0x20)==4 && read32(db+0x24)==0x8000 &&
+           read32(db+0x2c)==10100 &&
+           *(const volatile uint64_t *)UINT64_C(0xa03d9ce18)==UINT64_C(0x40faddc0) &&
+           current==read32(UINT64_C(0xa03da6bc4)) &&
+           read32(UINT64_C(0xa03d9912c))==4;
+}
+/* Only the BL at 40F9D158. Keep the factory arithmetic and do not modify
+ * the other caller (remaining count). The private side may REDUCE this
+ * local availability value only. Original 40F9D15C..1D8 owns dispatch.
+ * No writes to permits, event masks, R, writer or contact state. */
+SLOW_CODE void m82_raw_budget(uint32_t *pair)
+{
+    M8_DIRECT(0x40f9d344,void (*)(uint32_t *))(pair);
+    struct runtime *p=counter_runtime();
+    if(!p || ANCHOR->bytes!=sizeof *p)return;
+    uint32_t g=__atomic_load_n(&M82_BUDGET(p,1),__ATOMIC_ACQUIRE);
+    if(g && g==m82_owned_hold(p) && m82_raw_pool() &&
+       g==__atomic_load_n(&M82_BUDGET(p,1),__ATOMIC_ACQUIRE)) {
+        if(m82_pending_frame()) {
+            /* The worker may have observed a different phase. Recheck
+             * the request on its next tick even if slot pressure persists. */
+            m82_increment(&M82_BUDGET(p,14));
+            __atomic_store_n(&M82_BUDGET(p,10),1,__ATOMIC_RELEASE);
+        } else if(*pair) {
+            *pair=0;
+            __atomic_store_n(&M82_BUDGET(p,8),1,__ATOMIC_RELEASE);
+            m82_increment(&M82_BUDGET(p,3));
+        }
+        m82_increment(&M82_BUDGET(p,5));
+    }
+    /* A raw mode input may go away between observation and the
+     * original entry guard. Only acknowledge actual arithmetic in
+     * this pool. Concurrent native evaluation may also consume it. */
+    if(__atomic_load_n(&M82_BUDGET(p,12),__ATOMIC_ACQUIRE) && m82_raw_pool())
+        __atomic_store_n(&M82_BUDGET(p,12),0,__ATOMIC_RELEASE);
+}
+/* Only the PRE worker changes the pressure request. Crossing the high or
+ * low mark asks the factory service to re-evaluate its own pools, even
+ * when the last write completed without another RAW allocation. No waits
+ * in the producer, file service, GPIO, or original budget hook. */
+static SLOW_CODE void m82_pressure_stop(struct runtime *p)
+{
+    uint32_t old=__atomic_load_n(&M82_BUDGET(p,1),__ATOMIC_ACQUIRE);
+    uint32_t g=m82_owned_hold(p);
+    /* sustained write pressure. One writer, the PRE worker. Use only the unused
+     * tails of receipt[15] and [16], never the press timestamp in [0].
+     * Start each owned hold at the original threshold. On an observed
+     * low crossing after actual private throttling, try one smaller
+     * reserve on the NEXT rise. No writer retirement or permission here. */
+    _Static_assert(offsetof(struct runtime, log[15].followup_delta_us)==7636,"tier ABI");
+    uint32_t tier=M82_BUDGET(p,15);
+    if(!g || g!=M82_BUDGET(p,16) || tier>4) {
+        M82_BUDGET(p,16)=g;
+        M82_BUDGET(p,15)=tier=0;
+    }
+    if(!g && !old && !__atomic_load_n(&M82_BUDGET(p,8),__ATOMIC_ACQUIRE) &&
+       !__atomic_load_n(&M82_BUDGET(p,10),__ATOMIC_ACQUIRE))return;
+    uint64_t trigger=__atomic_load_n(&p->trigger_us,__ATOMIC_ACQUIRE);
+    unsigned busy=0,writing=0;
+    if(g)for(unsigned i=0;i<SLOTS;i++){
+        unsigned phase=__atomic_load_n(&p->pending[i].phase,__ATOMIC_ACQUIRE);
+        busy+=phase!=0;
+        writing|=phase==5;
+    }
+    if(busy>M82_BUDGET(p,7))M82_BUDGET(p,7)=busy;
+    /* Only shrink after the preceding request really reduced the
+     * native result and drained to its low mark. Keep the first high
+     * mark above a full one-second PRE window. At sustained pressure
+     * keep one writer supplied while making room for a re-press. */
+    static const uint8_t high_at[6]={22,14,8,4,3},low_at[6]={19,10,5,2,1};
+    uint32_t high=high_at[tier],low=low_at[tier];
+    /* No settings service under the original pool lock. Re-evaluate on
+     * the worker, withdraw via the factory recomputation; keep the final
+     * slot fence for work already submitted by a real held release. */
+    uint32_t want=(g && busy>low && (old==g || (writing && busy>=high) || busy>=25)
+                   && CH_scope()) ? g : 0;
+    if(g && old==g && tier<4 && busy<=low && m82_raw_pool() &&
+       __atomic_load_n(&M82_BUDGET(p,8),__ATOMIC_ACQUIRE) &&
+       !m82_pending_frame() && g==m82_owned_hold(p))
+        M82_BUDGET(p,15)=tier+1;
+    if(want && !m82_raw_pool())want=0;
+    if(want && m82_pending_frame()) {
+        m82_increment(&M82_BUDGET(p,13));
+        want=0; /* release an existing private reduction via factory only */
+    }
+    if(want!=old){
+        __atomic_store_n(&M82_BUDGET(p,1),want,__ATOMIC_RELEASE);
+        __atomic_fetch_add(&M82_BUDGET(p,9),1,__ATOMIC_RELEASE);
+        m82_increment(&M82_BUDGET(p,want ? 2 : 4));
+    }
+    /* If the factory path was disabled during release, retain the debt.
+     * Retry with the pool enabled. Only a real recomputation can unblock. */
+    if((__atomic_load_n(&M82_BUDGET(p,10),__ATOMIC_ACQUIRE) || (want && want!=old) || (!want && __atomic_load_n(&M82_BUDGET(p,8),__ATOMIC_ACQUIRE))) &&
+       m82_raw_pool()) {
+        __atomic_exchange_n(&M82_BUDGET(p,10),0,__ATOMIC_ACQ_REL);
+        if(!want)__atomic_store_n(&M82_BUDGET(p,8),0,__ATOMIC_RELEASE);
+        __atomic_store_n(&M82_BUDGET(p,12),1,__ATOMIC_RELEASE);
+        M8_DIRECT(0x40f9d0f4,void (*)(void))();
+        if(__atomic_exchange_n(&M82_BUDGET(p,12),0,__ATOMIC_ACQ_REL) || !m82_raw_pool())
+            __atomic_store_n(&M82_BUDGET(p,10),1,__ATOMIC_RELEASE);
+        m82_increment(&M82_BUDGET(p,6));
+    }
+    /* Last resort. A run which reaches this branch
+     * cannot qualify as continuous throttling. Never issue a restart. */
+    if(busy<29 || g!=m82_owned_hold(p) ||
+       trigger!=__atomic_load_n(&p->trigger_us,__ATOMIC_ACQUIRE))return;
+    uint32_t expected=0;
+    if(!__atomic_compare_exchange_n(&p->pending_half_release,&expected,2,0,
+                                    __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return;
+    __atomic_store_n(&p->stop_slots,busy,__ATOMIC_RELEASE);
+    __atomic_fetch_add(&p->pressure_stops,1,__ATOMIC_RELAXED);
+    m8_original_GPIO_input(read32(UINT64_C(0xa03da6a5c)),0);
+    __atomic_store_n(&p->pending_half_release,1,__ATOMIC_RELEASE);
+}
+/* No timeout or permission mask proves engine retirement. Check
+ * the actual input levels, native R, engine, callback and request words.
+ * Call this again after the settings read, with registration sealed. */
+static SLOW_CODE int m82_release_clear(void)
+{
+    return !read32(UINT64_C(0xa03da6ab4)) && !read32(UINT64_C(0xa03da6ab8)) &&
+           !read32(UINT64_C(0xa03d99160)) && m82_native_idle();
+}
+/* A quarantine is still terminal for PRE. The next independent edge
+ * belongs to stock. Never use this predicate for a PRE offer, a replay,
+ * or a live full. Retain all refused contacts across the handback. */
+static SLOW_CODE int m82_handback(struct runtime *p)
+{
+    if(m81_capture_owned(p) || p->start_ticket || !m82_sources_idle(p) ||
+       !m82_release_clear() ||
+       __atomic_load_n(&M82_BUDGET(p,1),__ATOMIC_ACQUIRE) ||
+       __atomic_load_n(&M82_BUDGET(p,8),__ATOMIC_ACQUIRE) ||
+       __atomic_load_n(&M82_BUDGET(p,10),__ATOMIC_ACQUIRE) ||
+       __atomic_load_n(&M82_BUDGET(p,12),__ATOMIC_ACQUIRE) ||
+       !native_budget_restore(p))return 0;
+    uint32_t expected=0;
+    if(!__atomic_compare_exchange_n(&p->registering,&expected,UINT32_C(0x80000000),0,
+                                    __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return 0;
+    int ok=!m81_capture_owned(p) && !p->start_ticket &&
+           m82_gate_scan(__atomic_load_n(&p->native_half_closed,__ATOMIC_ACQUIRE)==1) &&
+           m82_release_clear();
+    if(ok)__atomic_store_n(&p->task_state,5,__ATOMIC_RELEASE);
+    __atomic_fetch_and(&p->registering,UINT32_C(0x7fffffff),__ATOMIC_RELEASE);
+    return ok;
+}
+/* Idle retirement has no authority to start a new exposure.
+ * Entry is after real 1C acknowledgement only. The menu itself can
+ * veto new exposures. It cannot own a retired PRE generation forever.
+ * Check contacts, counter ownership and actual engine/descriptor state.
+ * Do not consume a live request on this branch. */
+static __attribute__((noinline,section(".slow"))) int m82_retire_only(struct runtime *p)
+{
+    uint32_t task=__atomic_load_n(&p->task_state,__ATOMIC_ACQUIRE);
+    return (task==2 || task==4) &&
+       /* A later half may have had no permission to create PRE.
+        * Its 1C still owes a handback. Keep direct authored exposures
+        * and live counter publication outside this extra case. */
+       (task==4 || __atomic_load_n(&p->precycle,__ATOMIC_ACQUIRE) ||
+        ((!__atomic_load_n(&p->trigger_us,__ATOMIC_ACQUIRE) ||
+          __atomic_load_n(&M82_NATIVE_RECONTACT(p),__ATOMIC_ACQUIRE)) &&
+         !__atomic_load_n(&p->counter_active,__ATOMIC_ACQUIRE))) &&
+       __atomic_load_n(&p->pending_half_release,__ATOMIC_ACQUIRE)==1 &&
+       !__atomic_load_n(&p->synthetic,__ATOMIC_ACQUIRE) &&
+       !__atomic_load_n(&p->start_ticket,__ATOMIC_ACQUIRE) &&
+       !__atomic_load_n(&p->counter_busy,__ATOMIC_ACQUIRE) &&
+       !__atomic_load_n(&p->half,__ATOMIC_ACQUIRE) &&
+       !__atomic_load_n(&p->full,__ATOMIC_ACQUIRE) &&
+       m82_sources_idle(p) && m82_release_clear();
+}
+
+static __attribute__((noinline,section(".slow"))) int m82_adjacent(struct runtime *p)
+{
+    uint32_t prev=__atomic_load_n(&M82_POST(p),__ATOMIC_ACQUIRE);
+    return prev && p->generation==prev+1;
+}
+/* Caller holds the registration seal after the old native 1C and
+ * m82_auto_ready. Renew only a committed, still-held full after real PRE.
+ * Already released taps and other replays retain finite writer handling. */
+static SLOW_CODE void m82_recontact_route(struct runtime *p,int issue_full)
+{
+    uint32_t route=0;
+    if(issue_full && (p->precycle || m82_adjacent(p)) && __atomic_load_n(&p->half,__ATOMIC_ACQUIRE)==1 &&
+       __atomic_load_n(&p->full,__ATOMIC_ACQUIRE) &&
+       !__atomic_load_n(&p->counter_busy,__ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&p->counter_active,0,__ATOMIC_RELEASE);
+        route=1;
+    }
+    __atomic_store_n(&M82_NATIVE_RECONTACT(p),route,__ATOMIC_RELEASE);
+}
+/* The kernel serializes a queued activation after actual exit.
+ * An extra entry is only for retirement. A fresh stack never reopens PRE.
+ * At most one additional reservation after the first re-entry, before
+ * another wait can fail. Neither return code substitutes for an exit. */
+static SLOW_CODE void m82_reserve_exit(struct runtime *p, unsigned slot)
+{
+    int32_t rc=M8_DIRECT(0x401855e0,int32_t (*)(int32_t))((int32_t)p->task_id);
+    __atomic_store_n(&M82_BUDGET(p,slot),rc?(uint32_t)rc:1u,__ATOMIC_RELEASE);
+}
+static SLOW_CODE int m82_worker_entry(struct runtime *p)
+{
+    uint32_t t=__atomic_load_n(&p->task_state,__ATOMIC_ACQUIRE);
+    if(t!=4)return t==1 || t==2;
+    if(!__atomic_exchange_n(&M82_BUDGET(p,18),1,__ATOMIC_ACQ_REL))
+        m82_reserve_exit(p,19);
+    return 1;
+}
 static void preacquire_worker(void *context)
 {
     struct runtime *p=context;
+    if(!m82_worker_entry(p))return;
     uint32_t retire_waits=0;
     uint32_t qualified=0,previous_count=UINT32_MAX,wait_failed=0;
     uint64_t qualify_at=0;
     for(;;) {
+        m82_recheck_scope(p);
         if(p->task_state==4 || __atomic_load_n(&p->half_close_ack,__ATOMIC_ACQUIRE)==3 ||
            (!(p->gate_count&15) && m82_stalled(p,&previous_count))) {
             __atomic_store_n(&p->task_state,4,__ATOMIC_RELEASE);
@@ -1145,11 +1666,7 @@ static void preacquire_worker(void *context)
             if(p->pending_half_release || p->native_half_closed)
                 __atomic_compare_exchange_n(&p->queued_full,&waiting,0,0,
                                         __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
-            if(!m81_capture_owned(p) && !p->start_ticket &&
-               m82_auto_ready(p) && native_budget_restore(p)){
-                __atomic_store_n(&p->task_state,5,__ATOMIC_RELEASE);
-                return;
-            }
+            if(m82_handback(p))return;
         }
         /* Physical full-up and half-up can arrive in either order.
          * Keep the ordinary cancel mailbox unchanged. Re-check only on
@@ -1173,7 +1690,13 @@ static void preacquire_worker(void *context)
         /* Pending 2 still fences re-entry and retires the old writer,
          * but the GPIO producer has not returned from native full-up yet.
          * Native half-up must not race that call's deferred-edge check. */
+        /* Never re-arm or close the native half under a still-held
+         * original full. A queued new full is a distinct contact. */
         if(__atomic_load_n(&p->pending_half_release,__ATOMIC_ACQUIRE)==1 &&
+           !(p->half && !p->icon.expired && p->icon.admission==M81_REVOKED) &&
+           (!__atomic_load_n(&p->full,__ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&p->queued_full,__ATOMIC_ACQUIRE) ||
+            !__atomic_load_n(&p->half,__ATOMIC_ACQUIRE)) &&
            __atomic_load_n(&p->replay_state,__ATOMIC_ACQUIRE)!=3 &&
            m82_sources_idle(p) &&
            native_budget_restore(p)) {
@@ -1209,6 +1732,7 @@ close_half:
          * half immediately. Let the worker revisit automatic PRE after a
          * wait and a fresh check. Never defer the real full or Key1C. */
         uint32_t ticket=__atomic_load_n(&p->start_ticket,__ATOMIC_ACQUIRE);
+        int issue_full=0;
         if(__atomic_load_n(&p->replay_state,__ATOMIC_ACQUIRE)==3) {
             if(now_us()>=p->half_close_deadline_us) {
                 uint32_t requested=1;
@@ -1216,13 +1740,16 @@ close_half:
                     p->faults++;m82_event(p,30); /* only a late actual key1C may finish */
                 }
             }
+            int permit=0;
             if(!__atomic_load_n(&p->half_close_ack,__ATOMIC_ACQUIRE) &&
                __atomic_load_n(&p->native_half_closed,__ATOMIC_ACQUIRE) &&
                /* The real 1C has already run. A drained writer is not an
                 * idle capture engine. Keep the previous PRE generation
                 * until DB10, engine and the callback slot have retired.
                 * A plain tap still takes the original close path. */
-               (p->precycle ? m82_auto_ready(p) : m82_joined(p)) &&
+               ((p->task_state!=4 &&
+                 (permit=((p->precycle || m82_adjacent(p) || __atomic_load_n(&M82_NATIVE_RECONTACT(p),__ATOMIC_ACQUIRE)) ? m82_auto_ready(p) : m82_joined(p)))) ||
+                m82_retire_only(p)) &&
                native_budget_restore(p)) {
                 /* A fresh producer could have entered during the slot scan.
                  * Seal the last check and verify the entire table again.
@@ -1232,6 +1759,28 @@ close_half:
                 if(__atomic_compare_exchange_n(&p->registering,&free_count,UINT32_C(0x80000000),0,
                                                __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
                     if(slots_idle(p)) {
+                        /* Keep the returned 1C fenced while arbitrating
+                         * the old full. Expiry yields this handoff to the held
+                         * half. A renewal or busy engine retries next tick.
+                         * Only the worker can own a committed full. */
+                        if(p->task_state!=4 &&
+                           __atomic_load_n(&p->queued_full,__ATOMIC_ACQUIRE)) {
+                            issue_full=m82_take_full(p,permit);
+                            if(!issue_full && __atomic_load_n(&p->queued_full,__ATOMIC_ACQUIRE))
+                                goto unseal;
+                        }
+                        if(!permit){
+                            /* Never pass ownership across an incoming edge.
+                             * In-flight registrations remain fenced. */
+                            if(__atomic_load_n(&p->half,__ATOMIC_ACQUIRE) ||
+                               __atomic_load_n(&p->full,__ATOMIC_ACQUIRE) ||
+                               __atomic_load_n(&p->counter_busy,__ATOMIC_ACQUIRE) ||
+                               __atomic_load_n(&p->queued_full,__ATOMIC_ACQUIRE) ||
+                               !m82_release_clear())goto unseal;
+                            __atomic_store_n(&p->counter_active,0,__ATOMIC_RELEASE);
+                        }
+                        /* Still under the registration seal after native 1C. */
+                        m82_recontact_route(p,issue_full);
                         __atomic_store_n(&p->precycle,0,__ATOMIC_RELEASE);
                         /* Own the handoff before opening the physical contact path.
                          * Bit 0 is physical half. Bit 1 is private to this very short
@@ -1259,6 +1808,7 @@ close_half:
                             }
                         }
                     }
+unseal:
                     __atomic_fetch_and(&p->registering,UINT32_C(0x7fffffff),__ATOMIC_RELEASE);
                 }
             }
@@ -1266,17 +1816,16 @@ close_half:
         /* A real short full can finish before the old native epoch joins.
          * Retain one pending press, then use the original finite-limit path.
          * No synthetic RAW-ready, key acknowledgment or owner transition. */
-        if(p->task_state!=4 && __atomic_load_n(&p->queued_full,__ATOMIC_ACQUIRE)==1 &&
+        if(issue_full || (p->task_state!=4 && __atomic_load_n(&p->queued_full,__ATOMIC_ACQUIRE)==1 &&
            !__atomic_load_n(&p->replay_state,__ATOMIC_ACQUIRE) &&
            !__atomic_load_n(&p->pending_half_release,__ATOMIC_ACQUIRE) &&
            __atomic_load_n(&p->native_half_closed,__ATOMIC_ACQUIRE) &&
            m82_joined(p) &&
-           native_budget_restore(p)) {
-            uint32_t expected=1;
-            if(__atomic_compare_exchange_n(&p->queued_full,&expected,M82_CHECKING,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE) &&
-               m82_replay_ready(p)) {
+           native_budget_restore(p))) {
+            if(issue_full || m82_take_full(p,1)) {
                 uint64_t trigger=__atomic_load_n(&p->queued_trigger_us,__ATOMIC_ACQUIRE);
-                counter_begin(p);p->precycle=0;
+                if(!__atomic_load_n(&M82_NATIVE_RECONTACT(p),__ATOMIC_ACQUIRE))counter_begin(p);
+                p->precycle=0;
                 p->replay_baseline=__atomic_load_n(&p->deferred,__ATOMIC_ACQUIRE);
                 p->replay_ack=0;p->replay_deadline_us=0;
                 p->replay_hard_deadline_us=now_us()+UINT64_C(2000000);
@@ -1292,7 +1841,8 @@ close_half:
         if(__atomic_load_n(&p->replay_state,__ATOMIC_ACQUIRE)==1 &&
            !__atomic_load_n(&p->full,__ATOMIC_ACQUIRE)) {
             uint64_t at=now_us();
-            int produced=__atomic_load_n(&p->deferred,__ATOMIC_ACQUIRE)>p->replay_baseline;
+            unsigned route=__atomic_load_n(&M82_NATIVE_RECONTACT(p),__ATOMIC_ACQUIRE);
+            int produced=route ? route==2 : __atomic_load_n(&p->deferred,__ATOMIC_ACQUIRE)>p->replay_baseline;
             int ack=__atomic_load_n(&p->replay_ack,__ATOMIC_ACQUIRE);
             int timeout=at>=p->replay_hard_deadline_us;
             if((ack && produced && p->replay_deadline_us && at>=p->replay_deadline_us) || timeout) {
@@ -1336,7 +1886,8 @@ close_half:
              * apply before capture starts. Never write its caches or ready bits. */
             /* Preparation may yield. Leave the generation ticket withdrawable
              * until after a second read, without spinning on either task. */
-            if(!native_budget_prepare(p) || !m82_auto_ready(p))goto worker_tick;
+            if(!native_budget_prepare(p) || native_window_us()!=p->window_us ||
+               !m82_auto_ready(p))goto worker_tick;
             m82_event(p,18);
             if(__atomic_compare_exchange_n(&p->start_ticket,&ticket,M82_ISSUING,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
                 __atomic_store_n(&p->synthetic,1,__ATOMIC_RELEASE);
@@ -1359,7 +1910,8 @@ close_half:
                 }
             }
         }
-        if(m81_restore_ready(p))
+        /* No native gate scan merely to clear an inactive counter. */
+        if(__atomic_load_n(&p->counter_active,__ATOMIC_ACQUIRE) && m81_restore_ready(p))
             __atomic_store_n(&p->counter_active,0,__ATOMIC_RELEASE);
         /* No temporary d2 override exists. Avoid a second
          * unused d2 query on every idle tick. The mandatory checks
@@ -1372,7 +1924,9 @@ worker_tick:;
          * during PRE, key replay and release. The first background
          * cleanup after an asynchronous up can be 15 ticks later. */
         uint32_t committed=__atomic_load_n(&p->full,__ATOMIC_ACQUIRE);
-        if(!committed)m8_icon_tick(p);
+        /* Expiry already requires half. Avoid its clock call when idle. */
+        if(!committed && __atomic_load_n(&p->half,__ATOMIC_ACQUIRE))m8_icon_tick(p);
+        m82_pressure_stop(p); /* also repay a budget recheck after physical release */
         p->gate_count++;
         /* A post-cut half-up does not directly set the AF mailbox.
          * Observe that private edge between waits, also during a real full.
@@ -1427,18 +1981,29 @@ static void start_worker(struct runtime *p)
     expected=1;
     __atomic_compare_exchange_n(&p->task_state,&expected,rc?3u:2u,0,
                                 __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+    if(!rc && __atomic_load_n(&p->task_state,__ATOMIC_ACQUIRE)!=5)
+        m82_reserve_exit(p,17);
 }
 void m8_key_dispatch(uint32_t message,const void *argument)
 {
     struct runtime *p=0;
     p=m82_active_runtime();
-    if(message==0x1a && CH_scope()) {
+    if(message==0x1a) {
+        /* Retain the pre-dispatch scope check for existing owners. An
+         * idle late Key1A needs only its native body. Detect a new owner
+         * arriving inside that body and qualify it before activation. */
+        int cold=p && !__atomic_load_n(&p->task_state,__ATOMIC_ACQUIRE);
+        int owned=cold && m81_capture_owned(p);
+        int scoped=owned && CH_scope();
         m8_original_key_dispatch(message,argument);
         /* Key1A may return after the entire physical tap. A queued
          * full still needs its consumer. start_worker has a one-shot CAS. */
-        if(p)start_worker(p);
+        if(cold && (scoped || (!owned && m81_capture_owned(p) && CH_scope())) &&
+           m81_capture_owned(p))
+            start_worker(p);
         return;
     }
+    if(p && !m81_capture_owned(p)){m8_original_key_dispatch(message,argument);return;}
     if(p && message==0x1b) {
         if(__atomic_load_n(&p->replay_state,__ATOMIC_ACQUIRE)==1 &&
            !__atomic_exchange_n(&p->replay_ack,1,__ATOMIC_ACQ_REL))
@@ -1481,7 +2046,52 @@ void m8_key_dispatch(uint32_t message,const void *argument)
     }
     m8_original_key_dispatch(message,argument);
 }
-void m8_GPIO_input(uint32_t logical,uint64_t level)
+/* The dispatcher serializes all physical GPIO and AF aliases. Reserve
+ * bit 0 first so a new AF-only down cannot slip into stock during a
+ * late 1C. Refuse that alias without publishing a blocked real edge.
+ * Never undo bit 1 (worker handoff) or another producer's held level. */
+static SLOW_CODE int m82_submit_half(struct runtime *p,uint32_t line,int alias)
+{
+    uint32_t before=__atomic_load_n(&p->generation,__ATOMIC_ACQUIRE);
+    uint32_t held=__atomic_fetch_or(&p->half,1,__ATOMIC_ACQ_REL);
+    if(alias && (__atomic_load_n(&p->task_state,__ATOMIC_ACQUIRE)>2 ||
+                 __atomic_load_n(&p->blocked_contacts,__ATOMIC_ACQUIRE))) {
+        if(!(held&1))__atomic_fetch_and(&p->half,~1u,__ATOMIC_ACQ_REL);
+        return 0;
+    }
+    if(!held && !__atomic_load_n(&p->pending_half_release,__ATOMIC_ACQUIRE) &&
+       !__atomic_load_n(&p->queued_full,__ATOMIC_ACQUIRE) &&
+       !__atomic_load_n(&p->replay_state,__ATOMIC_ACQUIRE) &&
+       __atomic_load_n(&p->half,__ATOMIC_ACQUIRE)==1 &&
+       __atomic_load_n(&p->generation,__ATOMIC_ACQUIRE)==before)
+        m82_new_half(p,line);
+    return 1;
+}
+SLOW_CODE int m82_af_half(uint32_t line)
+{
+    if(!CH_scope())return 0;
+    struct runtime *p=runtime();
+    return p && m82_submit_half(p,line,1);
+}
+/* Evaluate while the real old level is still present, prior to
+ * claiming its release. Never enter a drain without winning the claim.
+ * An ordinary half-up still owns its original cancellation duties. */
+static __attribute__((noinline)) int m82_reserve_release(struct runtime *p,int full_up)
+{
+    uint32_t drain=m82_owned_hold(p);
+    uint64_t key=p->trigger_us;
+    if(!drain || !key || m82_post_key(p)!=key ||
+       !pending_resolved(p) || !m82_live_key(p,key)){
+        if(full_up)return 0;
+        drain=0;
+    }
+    uint32_t free=0;
+    if(!__atomic_compare_exchange_n(&p->pending_half_release,&free,2,0,
+                                    __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return 0;
+    if(drain)__atomic_store_n(&M82_DRAIN(p),drain,__ATOMIC_RELEASE);
+    return 1;
+}
+__attribute__((optimize("no-tree-ter"))) void m8_GPIO_input(uint32_t logical,uint64_t level)
 {
     uint32_t half=read32(UINT64_C(0xa03da6a58));
     uint32_t full=read32(UINT64_C(0xa03da6a5c));
@@ -1490,11 +2100,22 @@ void m8_GPIO_input(uint32_t logical,uint64_t level)
     if(logical!=half && logical!=full){m8_original_GPIO_input(logical,level);return;}
     struct runtime *p=0;
     p=m82_active_runtime();
+    /* Ordered r4. GPIO serializes contact edges. Only a full-up already
+     * delivered by our half-up can leave this single-use token. Its
+     * physical tail must not close a new PRE window after handoff.
+     * The old cut was already closed on the half-up path. */
+    if(p && logical==full && !level &&
+       __atomic_exchange_n(&M82_BUDGET(p,11),0,__ATOMIC_ACQ_REL)) {
+        __atomic_store_n(&p->full,0,__ATOMIC_RELEASE);
+        return;
+    }
     if(p && (p->blocked_contacts || __atomic_load_n(&p->task_state,__ATOMIC_ACQUIRE)==4)){
         /* Input task is serialized. A refused half may straddle handback.
          * Consume the rest of that physical press, even after native idle. */
         uint32_t *held=logical==half ? &p->half : &p->full;
-        if(!*held){
+        /* Bit 1 is the worker's handoff fence, never a physical half.
+         * A refused down on that instruction must consume its up too. */
+        if(!(__atomic_load_n(held,__ATOMIC_ACQUIRE)&1)){
             uint32_t bit=logical==half ? 1u : 2u;
             if(level)p->blocked_contacts|=bit;else p->blocked_contacts&=~bit;
             return;
@@ -1504,29 +2125,23 @@ void m8_GPIO_input(uint32_t logical,uint64_t level)
             *held=0;return;
         }
     }
-    /* A direct early full leaves the original half open. A second full
-     * on this same native half must not enter the replay queue, even
-     * if Key1A has since started the worker. A completed close remains
-     * eligible for the original closed-epoch queue. */
-    if(!m81_capture_owned(p) && ((logical==full && p && !p->native_half_closed) || !CH_scope())){
+    /* R14. A closed epoch does not own a later full. An OFF half
+     * already sent to stock can straddle a switch to ON. Pass the
+     * paired full straight through when no PRE contacts, outstanding
+     * slots, pending close or replay can claim it. The quarantine and
+     * one-use release fences above retain their original priority. */
+    if(!m81_capture_owned(p) && (logical==full || !CH_scope())){
         m8_original_GPIO_input(logical,level);return;
     }
-    if(level<=1 && logical==half && level && CH_scope()) {
+    /* A closing generation owns both edges of a physical half.
+     * The transient scope query can change as AF / menu state changes.
+     * A raw forwarded down here would lose its up in the pending path. */
+    if(level<=1 && logical==half && level &&
+       ((p && __atomic_load_n(&p->pending_half_release,__ATOMIC_ACQUIRE)) ||
+         CH_scope())) {
         if(!p)p=runtime();
         if(p){
-            /* Only the first physical edge outside a handoff can issue
-             * half-down. A deferred edge is picked up by the worker. */
-            /* The worker can consume this edge between publishing bit 0
-             * and observing the cleared retirement flags. Bit 1 covers
-             * the handoff itself. A different generation covers its return. */
-            uint32_t before=__atomic_load_n(&p->generation,__ATOMIC_ACQUIRE);
-            if(__atomic_fetch_or(&p->half,1,__ATOMIC_ACQ_REL) ||
-               __atomic_load_n(&p->pending_half_release,__ATOMIC_ACQUIRE) ||
-               __atomic_load_n(&p->queued_full,__ATOMIC_ACQUIRE) ||
-               __atomic_load_n(&p->replay_state,__ATOMIC_ACQUIRE) ||
-               __atomic_load_n(&p->half,__ATOMIC_ACQUIRE)!=1 ||
-               __atomic_load_n(&p->generation,__ATOMIC_ACQUIRE)!=before)return;
-            m82_new_half(p,logical);
+            (void)m82_submit_half(p,logical,0);
             return;
         }
     }
@@ -1544,6 +2159,8 @@ void m8_GPIO_input(uint32_t logical,uint64_t level)
                     m8_original_GPIO_input(logical,level);return;
                 }
             }
+            if(p->synthetic && !p->full && !p->pending_half_release && !p->queued_full)
+                m82_recheck_scope(p);
             if(!m81_decide(&p->icon.admission,M81_COMMITTED))return;
             if(__atomic_load_n(&p->full,__ATOMIC_ACQUIRE))return;
             m82_claim(p,M82_RENEWING);
@@ -1600,10 +2217,21 @@ void m8_GPIO_input(uint32_t logical,uint64_t level)
         }else {
             if(__atomic_load_n(&p->icon.admission,__ATOMIC_ACQUIRE)==M81_REVOKED)return;
             m81_close_cut(p,now_us());
+            /* When a real full-up ends a committed single-RAW train with
+             * its own outstanding native writes, end that level now.
+             * Do not restart rolling acquisition in the intervening gap.
+             * The worker still owns 1C and a renewed physical half.
+             * Never synthesize completion of pending RAW or native work. */
+            int close=m82_reserve_release(p,1);
             if(__atomic_load_n(&p->full,__ATOMIC_ACQUIRE) && !__atomic_load_n(&p->icon.expired,__ATOMIC_ACQUIRE))
                 __atomic_store_n(&p->icon.half_since_us,now_us(),__ATOMIC_RELEASE);
             __atomic_store_n(&p->full,0,__ATOMIC_RELEASE);
             __atomic_store_n(&p->icon.admission,M81_OPEN,__ATOMIC_RELEASE);
+            if(close){
+                m8_original_GPIO_input(full,0);
+                __atomic_store_n(&p->pending_half_release,1,__ATOMIC_RELEASE);
+                return;
+            }
             if(m82_claim(p,0))return;
             if(__atomic_load_n(&p->queued_full,__ATOMIC_ACQUIRE) ||
                __atomic_load_n(&p->replay_state,__ATOMIC_ACQUIRE))return;
@@ -1639,14 +2267,25 @@ void m8_GPIO_input(uint32_t logical,uint64_t level)
             return;
         }
         if((issuing || __atomic_load_n(&p->synthetic,__ATOMIC_ACQUIRE)) && ((p->raw_epoch&1) || __atomic_load_n(&p->icon.expired,__ATOMIC_ACQUIRE))) {
-            uint32_t expected=0;
-            /* Reserve the cancellation before publishing it to the worker.
-             * An issuing worker sends its own full-up before its next tick. */
-            if(__atomic_compare_exchange_n(&p->pending_half_release,&expected,2,0,
-                                           __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+            /* A half-up can be delivered before its physical full-up.
+             * It must publish the same old-group drain when eligible.
+             * The old token still consumes exactly one trailing full-up. */
+            if(m82_reserve_release(p,0)) {
                 uint32_t cancelled_generation=__atomic_load_n(&p->generation,__ATOMIC_ACQUIRE);
                 m82_event(p,13);
-                if(!issuing)m8_original_GPIO_input(full,0);
+                if(!issuing) {
+                    if(__atomic_load_n(&p->full,__ATOMIC_ACQUIRE)) {
+                        /* The old cut is sealed, this GPIO task owns the
+                         * cancellation and pending==2 excludes handoff.
+                         * Reopen only a committed admission. A later
+                         * physical up cannot change a new admission. */
+                        uint32_t commit=M81_COMMITTED;
+                        __atomic_compare_exchange_n(&p->icon.admission,&commit,
+                                M81_OPEN,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+                        __atomic_store_n(&M82_BUDGET(p,11),1,__ATOMIC_RELEASE);
+                    }
+                    m8_original_GPIO_input(full,0);
+                }
                 __atomic_store_n(&p->pending_half_release,1,__ATOMIC_RELEASE);
                 if (!p->trigger_us && !p->full && !p->half && !p->icon.expired)
                     __atomic_store_n(&p->cancel_focus_generation,cancelled_generation,__ATOMIC_RELEASE);
@@ -1722,51 +2361,24 @@ uint32_t m8_release_indicator_result(const void *request)
     return suppress_release_indicator() ? 0 : selected;
 }
 
+__attribute__((section(".slow"),noinline))
 uint32_t m8_cache_reuse_guard(const void *request)
 {
     uint32_t reuse=((const uint8_t *)request)[0x14];
     if(!reuse)return reuse;
-    uint32_t category=read32(UINT64_C(0xa03f493c4));
-    struct runtime *p=0;
-    int ch=0,after_ch_s=0,ordinary=0;
-    p=counter_runtime();
-    if(p){
-        uint32_t task=__atomic_load_n(&p->task_state,__ATOMIC_ACQUIRE);
-        if(task<2 || task==3)return reuse;
-        ch=category==1 && __atomic_load_n(&p->precycle,__ATOMIC_ACQUIRE) &&
-           read32(UINT64_C(0xa03f5206c))==1 && read32(UINT64_C(0xa03d9d218))==1;
-        after_ch_s=category==0 && __atomic_load_n(&p->generation,__ATOMIC_ACQUIRE) &&
-            !__atomic_load_n(&p->synthetic,__ATOMIC_ACQUIRE) &&
-            !__atomic_load_n(&p->pending_half_release,__ATOMIC_ACQUIRE) && pending_resolved(p);
-        /* half/full are current contact levels, not outstanding epoch owners.
-         * Ordinary full-down may have both set. Prior synthetic/slot/replay
-         * ownership must still be absent. An already queued real request may
-         * outlive full-down; the separate unowned check below covers it. */
-        ordinary=category<=1 &&
-            !__atomic_load_n(&p->precycle,__ATOMIC_ACQUIRE) &&
-            !__atomic_load_n(&p->synthetic,__ATOMIC_ACQUIRE) &&
-            !__atomic_load_n(&p->pending_half_release,__ATOMIC_ACQUIRE) &&
-            !__atomic_load_n(&p->queued_full,__ATOMIC_ACQUIRE) &&
-            !__atomic_load_n(&p->replay_state,__ATOMIC_ACQUIRE) &&
-            !__atomic_load_n(&p->half_close_ack,__ATOMIC_ACQUIRE) && pending_resolved(p);
-    }else{
-        /* First ordinary shot has no feature task or generation. Read the
-         * existing full-contact cache; never create a task or call a settings
-         * service under the original metadata mutex. Partial init is refused. */
-        if(ANCHOR->initialization || ANCHOR->magic || category>1)return reuse;
-        ordinary=1;
-    }
-    /* A real native F/M request can run after the physical full contact was
-     * released. Original532 observation copied an empty cache into F+380 in
-     * exactly that queued mode2 request, then dereferenced its NULL plane.
-     * Permit only an existing ordinary request with no PRE epoch owner; the
-     * original fresh branch still supplies the real native result. */
-    int ordinary_unowned=ordinary && (!p || !m81_capture_owned(p));
-    if(!ch && !after_ch_s &&
-       (!ordinary || (!read32(UINT64_C(0xa03da6ab8)) && !ordinary_unowned)))return reuse;
+    /* Do not read the factory cache, inspect F/M or force a new
+     * allocation for an ordinary request, including first CH and single
+     * after CH. The metadata mutex is no place for a settings service.
+     * Scope was checked at issue. Only an owned precycle can use this
+     * guard until the original callbacks retire. */
+    struct runtime *p=counter_runtime();
+    if(!p || !__atomic_load_n(&p->precycle,__ATOMIC_ACQUIRE) ||
+       read32(UINT64_C(0xa03f493c4))!=1 ||
+       read32(UINT64_C(0xa03f5206c))!=1 ||
+       read32(UINT64_C(0xa03d9d218))!=1)return reuse;
     uintptr_t F=*(const uintptr_t *)request;
     if(!F || !*(const uintptr_t *)(F+0x9e0))return reuse;
-    if(ch && (__atomic_load_n(&p->half,__ATOMIC_ACQUIRE) ||
+    if((__atomic_load_n(&p->half,__ATOMIC_ACQUIRE) ||
               __atomic_load_n(&p->synthetic,__ATOMIC_ACQUIRE) ||
               __atomic_load_n(&p->pending_half_release,__ATOMIC_ACQUIRE)))return 0;
     const volatile uint8_t *cache=(const volatile uint8_t *)UINT64_C(0xa0400e6d8);
@@ -1786,8 +2398,9 @@ void m8_plan_notification(uint32_t slot, uint32_t *plan, uintptr_t provider,
     if (p) for (unsigned i = 0; i < SLOTS; i++) {
         struct pending_plan *entry = &p->pending[i];
         if (__atomic_load_n(&entry->phase, __ATOMIC_ACQUIRE) == 2 &&
-            entry->plan == (uintptr_t)plan)
+            entry->plan == (uintptr_t)plan) {
             return;
+        }
     }
     M8_DIRECT(0x408699c8, void (*)(uint32_t, void *, uintptr_t, const void *))
         (slot, plan, provider, directory);

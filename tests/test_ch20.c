@@ -75,6 +75,132 @@ static void windows(void)
     }
 }
 
+/* Drive the real counter header with a single in-memory property. The post
+ * key and drain generation are inputs here, not simulations of GPIO edges. */
+enum { PHOTO_COUNT = 0x4505 };
+static struct runtime {
+    uint32_t counter_active, counter_busy, counter_shadow, counter_request_shadow;
+    uint32_t faults, generation, precycle, full, drain;
+    uint64_t trigger_us, post_key;
+} camera;
+static struct {
+    uint32_t initialization, magic;
+    struct runtime *allocation;
+} anchor = {2, 0x4d384a31, &camera};
+static uint32_t published, writes, metadata_count;
+
+static uint32_t native_read(uint32_t property)
+{
+    assert(property == PHOTO_COUNT);
+    return published;
+}
+
+static uint32_t native_write(uint32_t property, uint32_t value)
+{
+    assert(property == PHOTO_COUNT);
+    ++writes;
+    published = value;
+    return 1;
+}
+
+static uint32_t read32(uintptr_t address)
+{
+    assert(address == (uintptr_t)&metadata_count);
+    return metadata_count;
+}
+
+static int m8_native_wait_tick(unsigned ticks)
+{
+    assert(ticks == 1);
+    return 1;  /* Interrupt the wait if the test holds the lock. */
+}
+
+#define ANCHOR (&anchor)
+#define M8_DIRECT(address, type) service_##address
+#define service_0x40ec7ca0 native_read
+#define service_0x40ec7cd8 native_write
+#define M82_DRAIN(p) ((p)->drain)
+#define m82_post_key(p) ((p)->post_key)
+#define receipt(p, entry, event) ((void)0)
+#include "ch_precapture_counter.h"
+
+static void counter_ownership(void)
+{
+    camera = (struct runtime){.precycle = 1};
+    published = 20;
+    writes = 0;
+    counter_begin(&camera);
+    assert(m8_counter_write(PHOTO_COUNT, 23));
+    assert(m8_counter_read(PHOTO_COUNT) == 23);
+    assert(m8_counter_request_read(PHOTO_COUNT) == 23);
+    assert(published == 20 && writes == 0);
+
+    /* Cancel the rolling acquisition. An ordinary shot must see and advance
+     * the native count without incrementing the private request serial. */
+    camera.precycle = camera.counter_active = 0;
+    assert(m8_counter_read(PHOTO_COUNT) == 20);
+    assert(m8_counter_request_read(PHOTO_COUNT) == 20);
+    assert(m8_counter_write(PHOTO_COUNT, 21));
+    assert(published == 21 && writes == 1);
+    camera.precycle = 1;
+    counter_begin(&camera);
+    assert(m8_counter_read(PHOTO_COUNT) == 21);
+    assert(m8_counter_request_read(PHOTO_COUNT) == 23);
+    assert(m8_counter_write(PHOTO_COUNT, 22));
+    assert(m8_counter_request_read(PHOTO_COUNT) == 24);
+
+    /* An accepted writer can publish once. Older callbacks cannot rewind. */
+    uintptr_t metadata = (uintptr_t)&metadata_count - 0x250c;
+    assert(!counter_commit(&camera, 0));
+    metadata_count = 22;
+    assert(counter_commit(&camera, metadata));
+    metadata_count = 21;
+    assert(counter_commit(&camera, metadata));
+    assert(published == 22 && writes == 2);
+    camera.precycle = camera.counter_active = 0;
+    assert(m8_counter_write(PHOTO_COUNT, 25));
+    camera.precycle = 1;
+    counter_begin(&camera);
+    assert(m8_counter_request_read(PHOTO_COUNT) == 25);
+
+    /* A failed lock acquisition must not release another owner's lock. */
+    camera.counter_busy = 1;
+    assert(!m8_counter_write(PHOTO_COUNT, 26));
+    assert(camera.counter_busy && camera.faults == 1);
+    assert(m8_counter_request_read(PHOTO_COUNT) == 25 && published == 25);
+}
+
+static void counter_publication(void)
+{
+    const uint64_t key = (UINT64_C(1) << 32) + 10;
+    const struct {
+        uint64_t trigger, post;
+        uint32_t full, drain, publish;
+    } cases[] = {
+        {key, key, 1, 0, 1},  /* Matching hold */
+        {key, key, 0, 6, 1},  /* Tail of the released generation */
+        {key, key, 0, 5, 0},  /* Old drain */
+        {key, key, 0, 0, 0},  /* Rolling again */
+        {key,  10, 0, 6, 0},  /* Same low word, different trigger */
+        {key,   0, 1, 0, 0},  /* No numbered post stream yet */
+        {  0,   0, 0, 6, 0},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        camera = (struct runtime){
+            .generation = 6, .precycle = 1, .full = cases[i].full,
+            .drain = cases[i].drain, .trigger_us = cases[i].trigger,
+            .post_key = cases[i].post,
+        };
+        published = 118;
+        writes = 0;
+        counter_begin(&camera);
+        assert(m8_counter_write(PHOTO_COUNT, 119));
+        assert(m8_counter_read(PHOTO_COUNT) == 119);
+        assert(published == 118 + cases[i].publish && writes == cases[i].publish);
+        assert(!camera.counter_busy && !camera.faults);
+    }
+}
+
 int main(void)
 {
     settings();
@@ -84,6 +210,8 @@ int main(void)
     assert(!m82_can_signal(0, 1, 0));
     assert(!m82_can_signal(1, 0, 0));
     assert(!m82_can_signal(1, 1, 1));
-    puts("PASS: CH20 settings, admission, timing and signal helpers");
+    counter_ownership();
+    counter_publication();
+    puts("PASS: CH20 settings, admission, timing, signal and counter helpers");
     return 0;
 }
